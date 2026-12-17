@@ -47,6 +47,8 @@ const GITHUB_RAW_MIRROR = 'https://gh-proxy.org/';
 const HEALTH_KEY = 'lx-health';
 const HEALTH_COOLDOWN_MS = 30 * 60 * 1000;
 const MAX_HEALTH_ENTRIES = 60;
+// 在「发现 → 洛雪音源」页面里点标签停用的音源（存 canonicalKey 列表）。
+const REMOVED_KEY = 'lx-removed';
 
 // QQ 音乐关掉了网页版搜索接口（client_search_cp 一律 500），网关上的桌面包
 // 搜索方法也只剩 2001；匿名请求还能用的只有移动端方法。它只接受 POST 的 JSON
@@ -93,8 +95,9 @@ export async function stream({ id, quality }) {
   const reasons = [];
   const expanded = await expandSources(setting('sourceUrl'), Date.now() + INDEX_LOAD_MS + 2000);
   for (const error of expanded.errors) reasons.push(error);
-  let active = numberEntries(expanded.entries);
+  let active = activeEntries(expanded.entries, setting('disabledSources'));
   if (!expanded.entries.length && !expanded.errors.length) reasons.push('还没有填写洛雪音源地址');
+  else if (!active.length && expanded.entries.length) reasons.push('音源全部被停用了');
   if (active.length > 1) {
     const ordered = orderByHealth(active);
     if (ordered.map((entry) => entry.number).join() !== active.map((entry) => entry.number).join()) {
@@ -161,34 +164,162 @@ export async function stream({ id, quality }) {
 
 export async function testConnection({ settings }) {
   const raw = settings && settings.sourceUrl !== undefined ? settings.sourceUrl : setting('sourceUrl');
-  const expanded = await expandSources(raw, Date.now() + INDEX_LOAD_MS + 8000);
+  const deadline = Date.now() + INDEX_LOAD_MS + 8000;
+  const expanded = await expandSources(raw, deadline);
   const all = numberEntries(expanded.entries);
+  const rules = compileDisabled(setting('disabledSources'));
+  const active = all.filter((entry) => !isDisabled(entry, rules));
   if (!all.length) {
     if (expanded.errors.length) return `加载音源地址失败：${expanded.errors.join('；')}`;
     return '没有填写洛雪音源地址：只播放 QQ 音乐的免费地址。';
   }
-  const first = all[0];
-  let lx = null;
-  let status;
-  try {
-    const loaded = await withTimeout(loadScriptFrom(first.urls, 8000), 8500, '音源脚本下载超时');
-    lx = runLx(loaded.text);
-    const sources = await withTimeout(lx.sources(), 3500, '音源初始化超时');
-    status = `${first.number}. ${first.name} 测试通过${sources.length ? `（支持 ${sources.join('/')}）` : ''}`;
-  } catch (error) {
-    status = `${first.number}. ${first.name} 测试失败：${shortError(error)}`;
-  } finally {
-    if (lx) {
+  if (!active.length) {
+    const errors = expanded.errors.length ? `${expanded.errors.join('；')}。` : '';
+    return `${errors}共 ${all.length} 个音源，全部已停用：到侧边栏「发现 → 音源管理」点标签启用。`;
+  }
+
+  // 宿主一次调用最多等 30 秒：脚本下载用并发池（只是 fetch），初始化必须串行
+  // （音源脚本都读写同一个 globalThis.lx，不能同时跑）。
+  const testDeadline = Date.now() + 18000;
+  const loaded = new Map();
+  let cursor = 0;
+  await Promise.all(Array.from({ length: 4 }, async () => {
+    while (cursor < active.length) {
+      const entry = active[cursor++];
+      if (Date.now() > testDeadline - 5000) {
+        loaded.set(entry.number, { error: '测试超时' });
+        continue;
+      }
       try {
-        lx.close();
+        const script = await withTimeout(loadScriptFrom(entry.urls, 6000), 6500, '音源脚本下载超时');
+        loaded.set(entry.number, { text: script.text });
       } catch (error) {
-        // ignore
+        loaded.set(entry.number, { error: shortError(error) });
+      }
+    }
+  }));
+
+  const results = new Map();
+  for (const entry of active) {
+    const item = loaded.get(entry.number);
+    if (!item || item.error) {
+      // 下载失败多半是网络抖动，不算音源本身坏，不自动停用。
+      results.set(entry.number, { ok: false, hard: false, error: item ? item.error : '测试超时' });
+      continue;
+    }
+    if (Date.now() > testDeadline) {
+      results.set(entry.number, { ok: false, hard: false, error: '测试超时' });
+      continue;
+    }
+    let lx = null;
+    try {
+      lx = runLx(item.text);
+      const sources = await withTimeout(lx.sources(1500), 1700, '音源初始化超时');
+      if (!sources.length) throw new Error('音源没有响应初始化');
+      if (sources.indexOf('tx') < 0) throw new Error(`不支持 QQ 音乐（支持 ${sources.join('/')}）`);
+      results.set(entry.number, { ok: true, sources });
+    } catch (error) {
+      results.set(entry.number, { ok: false, hard: true, error: shortError(error) });
+    } finally {
+      if (lx) {
+        try {
+          lx.close();
+        } catch (error) {
+          // ignore
+        }
       }
     }
   }
-  const lines = [`共 ${all.length} 个音源：${all.map((entry) => `${entry.number}. ${entry.name}`).join('，')}`, status];
+
+  // 测试不通过的音源直接在「发现 → 音源管理」里关掉。
+  const autoDisabled = [];
+  for (const entry of active) {
+    const result = results.get(entry.number);
+    if (result && !result.ok && result.hard && setRemoved(canonicalKey(entry.urls[0]), true)) autoDisabled.push(entry.number);
+  }
+  if (autoDisabled.length) {
+    console.log(`[luoxue] 测试不通过，已自动停用 ${autoDisabled.length} 个音源：${autoDisabled.join(',')}`);
+    try {
+      if (host.cache && typeof host.cache.invalidate === 'function') host.cache.invalidate(['browse']);
+    } catch (error) {
+      // 缓存失效失败不影响本次返回
+    }
+  }
+
+  const health = readHealth();
+  const lines = [];
+  const enabledNow = active.length - autoDisabled.length;
+  const offCount = all.length - enabledNow;
+  const head = `${expanded.fromIndex ? '在线索引已加载：' : ''}共 ${all.length} 个音源，启用 ${enabledNow} 个`;
+  lines.push(offCount ? `${head}（停用 ${offCount} 个）。` : `${head}。`);
   for (const error of expanded.errors) lines.push(error);
-  return lines.join('\n');
+  const failed = active.filter((entry) => {
+    const result = results.get(entry.number);
+    return !result || !result.ok;
+  });
+  if (!failed.length) {
+    lines.push(`启用的 ${active.length} 个音源全部测试通过。`);
+  } else {
+    lines.push(`测试不通过 ${failed.length} 个：`);
+    for (const entry of failed) {
+      const result = results.get(entry.number);
+      const reason = result && result.error ? `：${result.error}` : '';
+      const tail = result && result.hard ? '已自动停用' : '未停用（可能是网络问题）';
+      lines.push(`${entry.number}. ${entry.name} — ${tail}${reason}${healthNote(health, entry)}`);
+    }
+  }
+  lines.push('启用/停用音源：到侧边栏「发现 → 音源管理」点 ✅/⛔ 标签。');
+  let report = lines.join('\n');
+  if (report.length > 900) report = `${report.slice(0, 880)}\n…`;
+  return report;
+}
+
+// 「发现 → 洛雪音源」这一页：每个音源一个可点击的标签，点一下启用/停用，
+// 序号与设置弹窗里「测试连接」列出的列表一致。
+export async function browse({ page }) {
+  const action = String(page || '');
+  let changed = false;
+  if (action.indexOf('off:') === 0) changed = setRemoved(action.slice(4), true);
+  else if (action.indexOf('on:') === 0) changed = setRemoved(action.slice(3), false);
+  if (changed) {
+    console.log(`[luoxue] 音源管理更新 ${action} -> ${JSON.stringify(removedList())}`);
+    try {
+      if (host.cache && typeof host.cache.invalidate === 'function') host.cache.invalidate(['browse']);
+    } catch (error) {
+      // 缓存失效失败不影响本次返回
+    }
+  }
+  let expanded;
+  try {
+    expanded = await expandSources(setting('sourceUrl'), Date.now() + INDEX_LOAD_MS + 4000);
+  } catch (error) {
+    expanded = { entries: [], errors: [shortError(error)], fromIndex: false };
+  }
+  const all = numberEntries(expanded.entries);
+  const rules = compileDisabled(setting('disabledSources'));
+  const chips = all.map((entry) => {
+    const off = isDisabled(entry, rules);
+    return {
+      title: `${off ? '⛔' : '✅'} ${entry.number}. ${entry.name}`,
+      page: `${off ? 'on' : 'off'}:${canonicalKey(entry.urls[0])}`,
+      selected: !off,
+    };
+  });
+  const enabled = all.filter((entry) => !isDisabled(entry, rules)).length;
+  const sections = [];
+  if (!all.length) {
+    const detail = expanded.errors.length ? `加载失败：${expanded.errors.join('；')}` : '还没有填写在线音源索引地址，请先到插件设置里填写。';
+    sections.push({ title: '还没有音源', subtitle: detail });
+  } else {
+    sections.push({
+      title: `${all.length} 个音源，启用 ${enabled} 个`,
+      subtitle: '点上面的标签启用或停用，停用的音源播放时直接跳过；序号与「测试连接」一致。',
+    });
+  }
+  return {
+    filters: chips.length ? [chips] : [],
+    sections,
+  };
 }
 
 function toTrack(song) {
@@ -380,6 +511,90 @@ function numberEntries(entries) {
   return entries.map((entry, index) => ({ name: entry.name, urls: entry.urls, number: index + 1 }));
 }
 
+function activeEntries(entries, disabledText) {
+  const rules = compileDisabled(disabledText);
+  return numberEntries(entries).filter((entry) => !isDisabled(entry, rules));
+}
+
+function parseDisabled(text) {
+  return String(text || '')
+    .split(/[\s,;，；、]+/)
+    .map((token) => token.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+// 停用规则：序号、序号范围（1-5）、名称/主机/URL 片段，例如 "2,5"、"fish"；
+// "*" 或 "all" 停用全部；"+fish" / "only:fish" 表示只保留匹配的音源。
+function compileDisabled(text) {
+  const rules = { all: false, only: false, blacklist: [], whitelist: [], removed: removedList() };
+  let onlyMode = false;
+  for (const token of parseDisabled(text)) {
+    if (token === '*' || token === 'all' || token === '全部') {
+      rules.all = true;
+      continue;
+    }
+    if (token.indexOf('+') === 0 || token.indexOf('only:') === 0) {
+      const value = token.indexOf('+') === 0 ? token.slice(1) : token.slice(5);
+      rules.only = true;
+      onlyMode = true;
+      for (const item of expandToken(value)) rules.whitelist.push(item);
+      continue;
+    }
+    const value = token.charAt(0) === '-' ? token.slice(1) : token;
+    for (const item of expandToken(value)) {
+      if (onlyMode) rules.whitelist.push(item);
+      else rules.blacklist.push(item);
+    }
+  }
+  if (rules.only && !rules.whitelist.length) rules.only = false;
+  return rules;
+}
+
+function expandToken(token) {
+  const range = /^(\d+)\s*[-~–—]\s*(\d+)$/.exec(token);
+  if (!range) return token ? [token] : [];
+  let low = Number(range[1]);
+  let high = Number(range[2]);
+  if (low > high) {
+    const swap = low;
+    low = high;
+    high = swap;
+  }
+  if (high - low > 100) high = low + 100;
+  const out = [];
+  for (let value = low; value <= high; value++) out.push(String(value));
+  return out;
+}
+
+function removedList() {
+  try {
+    const value = host.storage.get(REMOVED_KEY);
+    return Array.isArray(value) ? value.filter((item) => typeof item === 'string') : [];
+  } catch (error) {
+    return [];
+  }
+}
+
+// 把某个音源设为停用（true）或启用（false），返回是否真的改动了，重复调用不会再翻转。
+function setRemoved(key, removed) {
+  if (!key) return false;
+  const list = removedList();
+  const at = list.indexOf(key);
+  if (removed) {
+    if (at >= 0) return false;
+    list.push(key);
+  } else {
+    if (at < 0) return false;
+    list.splice(at, 1);
+  }
+  try {
+    host.storage.set(REMOVED_KEY, list);
+  } catch (error) {
+    // storage 不可用时忽略
+  }
+  return true;
+}
+
 function readHealth() {
   try {
     const value = host.storage.get(HEALTH_KEY);
@@ -452,6 +667,22 @@ function orderByHealth(entries) {
     groups[group].push(entry);
   }
   return groups[0].concat(groups[1], groups[2], groups[3]);
+}
+
+function matchToken(entry, haystack, token) {
+  if (/^\d+$/.test(token)) return Number(token) === entry.number;
+  return haystack.indexOf(token) >= 0;
+}
+
+// 停用项支持序号（按完整列表编号）、序号范围、名称/主机/URL 片段，也支持在
+// 「发现 → 洛雪音源」里点标签停用（存在 storage 里）。
+function isDisabled(entry, rules) {
+  if (!rules) return false;
+  if (rules.removed.indexOf(canonicalKey(entry.urls[0])) >= 0) return true;
+  const haystack = [entry.name, nameFromUrl(entry.urls[0]), hostOf(entry.urls[0])].concat(entry.urls).join(' ').toLowerCase();
+  if (rules.only) return !rules.whitelist.some((token) => matchToken(entry, haystack, token));
+  if (rules.all) return true;
+  return rules.blacklist.some((token) => matchToken(entry, haystack, token));
 }
 
 async function loadIndex(url, ms) {
